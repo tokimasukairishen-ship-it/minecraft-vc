@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <title>Bedrock Proximity Voice</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #111827; color: #f9fafb; }
+    main { max-width: 760px; margin: 0 auto; padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); }
+    h1 { font-size: 1.35rem; margin: 8px 0 16px; }
+    .card { background: #1f2937; border: 1px solid #374151; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    input, select { flex:1; min-width:180px; border:1px solid #4b5563; border-radius:9px; padding:12px; font-size:16px; background:#111827; color:white; }
+    button { border:0; border-radius:9px; padding:12px 14px; font-size:16px; background:#2563eb; color:white; touch-action:manipulation; }
+    button.secondary { background:#374151; }
+    button.danger { background:#b91c1c; }
+    button:disabled { opacity:.55; }
+    .status { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    .status strong { display:block; color:#93c5fd; min-height:1.2em; }
+    .status strong.ok { color:#86efac; }
+    .status strong.bad { color:#fca5a5; }
+    #command { width:100%; margin-top:8px; font-family:ui-monospace,monospace; font-size:13px; }
+    #participants { display:grid; gap:8px; }
+    .participant { display:grid; grid-template-columns:minmax(90px,1fr) 110px; gap:8px; align-items:center; }
+    progress { width:100%; height:18px; }
+    .notice { color:#fbbf24; font-size:.9rem; line-height:1.45; }
+    #peers { display:grid; gap:8px; }
+    .peer-status { display:flex; justify-content:space-between; gap:8px; background:#111827; border-radius:8px; padding:8px 10px; }
+    .peer-status .state { color:#93c5fd; }
+    #startupNotice { display:none; margin:0 0 12px; padding:12px; border:1px solid #d97706; border-radius:12px; background:#451a03; color:#fcd34d; line-height:1.45; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Bedrock近接ボイスチャット</h1>
+  <div id="startupNotice" role="status" aria-live="polite">サーバーを起動しています...（最大30秒ほどお待ちください）</div>
+
+  <div class="card">
+    <div class="row">
+      <select id="worldTags" aria-label="ワールド内プレイヤー">
+        <option value="">ワールドのプレイヤーを選択</option>
+      </select>
+      <input id="tag" maxlength="32" placeholder="ゲーマータグ（手入力）" autocomplete="nickname">
+      <button id="join">通話に参加</button>
+      <button id="mute" class="secondary" disabled>ミュート</button>
+    </div>
+  </div>
+
+  <div class="card status">
+    <div>サーバー接続状態<strong id="connection">未接続</strong></div>
+    <div>マイクラ連携状態<strong id="minecraft">待機中</strong></div>
+    <div>現在の範囲<strong id="range">25 ブロック</strong></div>
+    <div>トランシーバー<strong id="radio">OFF</strong></div>
+  </div>
+
+  <div class="card">
+    <strong>/wsserver 接続コマンド</strong>
+    <input id="command" readonly>
+    <div class="row" style="margin-top:8px">
+      <button id="copyCommand" class="secondary">コマンドをコピー</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input id="rangeInput" type="number" inputmode="numeric" min="1" max="500" value="25" aria-label="通話範囲">
+      <button id="rangeApply" class="secondary">範囲を適用</button>
+      <button id="radioOn" class="secondary">Radio ON</button>
+      <button id="radioOff" class="secondary">Radio OFF</button>
+      <button id="statusButton" class="secondary">Status</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>P2P通話状態</strong>
+    <div id="peers"></div>
+  </div>
+
+  <div class="card">
+    <strong>参加者（相対音量）</strong>
+    <div id="participants"></div>
+  </div>
+  <p class="notice">このページをユーザー操作で開き、通話に参加してください。バックグラウンド復帰時は接続を自動復旧します。標準プロトコルだけでは `/scriptevent` の確実な検知を保証できない場合があります。</p>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  let ws = null;
+  let wsReconnectTimer = null;
+  let wsReconnectAttempt = 0;
+  let localStream = null;
+  let selfTag = "";
+  let state = { range: 25, radio: false, players: {}, bedrockConnected: false, minecraftActivity: "待機中" };
+  let peers = new Map();
+  let peerStates = new Map();
+  let audioNodes = new Map();
+  let audioContext = null;
+  let silentOscillator = null;
+  let muted = false;
+  let intentionalClose = false;
+  let streamRecoveryTimer = null;
+  let startupCheckTimer = null;
+
+  const ICE_SERVERS = {
+    iceServers: [{
+      urls: [
+        "stun:google.com:19302",
+        "stun:stun.l.google.com:19302",
+        "stun:stun1.l.google.com:19302",
+        "stun:stun2.l.google.com:19302"
+      ]
+    }]
+  };
+
+  function wsUrl() {
+    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${location.host}/browser`;
+  }
+
+  function bedrockUrl() {
+    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${location.host}`;
+  }
+
+  async function ensureAudioContext() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) throw new Error("このブラウザはWeb Audio APIに対応していません");
+    if (!audioContext) {
+      audioContext = new Ctx();
+      const oscillator = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+      oscillator.frequency.value = 30;
+      gain.gain.value = 0;
+      oscillator.connect(gain).connect(audioContext.destination);
+      oscillator.start();
+      silentOscillator = oscillator;
+    }
+    if (audioContext.state === "suspended") await audioContext.resume();
+  }
+
+  function setConnection(text, kind = "") {
+    const el = $("connection");
+    el.textContent = text;
+    el.className = kind;
+  }
+
+  function setStartupNotice(visible) {
+    $("startupNotice").style.display = visible ? "block" : "none";
+  }
+
+  async function waitForServerReady() {
+    if (startupCheckTimer) clearTimeout(startupCheckTimer);
+    const deadline = Date.now() + 30000;
+    setStartupNotice(true);
+    setConnection("起動待機中");
+
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch("/health", { cache: "no-store" });
+        if (response.ok) {
+          setStartupNotice(false);
+          connectWebSocket();
+          return;
+        }
+      } catch (error) {
+        // Renderの無料プランでスリープ解除中の場合は再試行します。
+      }
+      await new Promise(resolve => {
+        startupCheckTimer = setTimeout(resolve, 1500);
+      });
+    }
+
+    setStartupNotice(false);
+    setConnection("サーバーに接続できません", "bad");
+  }
+
+  function connectWebSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    intentionalClose = false;
+    setConnection("接続中");
+    ws = new WebSocket(wsUrl());
+
+    ws.onopen = () => {
+      wsReconnectAttempt = 0;
+      setConnection("接続済み", "ok");
+      if (selfTag) ws.send(JSON.stringify({ type: "register", gamerTag: selfTag }));
+    };
+    ws.onclose = () => {
+      setConnection("切断（再接続中）", "bad");
+      if (!intentionalClose) scheduleWsReconnect();
+    };
+    ws.onerror = () => setConnection("エラー（再接続中）", "bad");
+    ws.onmessage = event => handleServerMessage(event);
+  }
+
+  function scheduleWsReconnect() {
+    if (wsReconnectTimer) return;
+    const delay = Math.min(30000, 800 * (2 ** wsReconnectAttempt++));
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWebSocket();
+    }, delay);
+  }
+
+  async function handleServerMessage(event) {
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+
+    if (message.type === "registered") {
+      selfTag = message.gamerTag;
+      $("tag").value = selfTag;
+    } else if (message.type === "state") {
+      state = { ...state, ...message };
+      renderState();
+      renderWorldTags();
+      updateGains();
+    } else if (message.type === "peers") {
+      reconcilePeers(message.peers || []);
+      renderParticipants(message.peers || []);
+    } else if (["offer", "answer", "ice"].includes(message.type)) {
+      await handleSignal(message);
+    } else if (message.type === "error") {
+      alert(message.message);
+    }
+  }
+
+  async function acquireMicrophone() {
+    if (localStream && localStream.getTracks().some(track => track.readyState === "live")) return localStream;
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1
+      },
+      video: false
+    });
+    localStream.getTracks().forEach(track => {
+      track.onended = () => {
+        if (!streamRecoveryTimer) streamRecoveryTimer = setTimeout(recoverStream, 500);
+      };
+    });
+    for (const pc of peers.values()) {
+      const senders = pc.getSenders();
+      for (const track of localStream.getAudioTracks()) {
+        if (!senders.some(sender => sender.track === track)) pc.addTrack(track, localStream);
+      }
+    }
+    return localStream;
+  }
+
+  async function recoverStream() {
+    streamRecoveryTimer = null;
+    if (!selfTag) return;
+    try {
+      await acquireMicrophone();
+      for (const pc of peers.values()) {
+        pc.restartIce();
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+      }
+    } catch (error) {
+      console.warn("マイク復旧に失敗しました", error);
+    }
+  }
+
+  async function join() {
+    const tag = $("tag").value.trim();
+    if (!tag) return alert("ゲーマータグを入力してください");
+    selfTag = tag;
+    try {
+      await ensureAudioContext();
+      await acquireMicrophone();
+      muted = false;
+      localStream.getAudioTracks().forEach(track => track.enabled = true);
+      $("mute").disabled = false;
+      $("join").disabled = true;
+      connectWebSocket();
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "register", gamerTag: tag }));
+      else setConnection("接続中");
+    } catch (error) {
+      alert(`マイクを開始できません: ${error.message}`);
+    }
+  }
+
+  function ensurePeer(peer) {
+    if (!peer || peer === selfTag || peers.has(peer)) return peers.get(peer);
+    const pc = new RTCPeerConnection(ICE_SERVERS);
+    peers.set(peer, pc);
+    peerStates.set(peer, "接続中");
+
+    if (localStream) localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+    pc.onicecandidate = event => {
+      if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ice", to: peer, candidate: event.candidate }));
+      }
+    };
+    pc.ontrack = event => attachRemoteAudio(peer, event.streams[0] || new MediaStream([event.track]));
+    pc.onconnectionstatechange = () => {
+      const value = pc.connectionState;
+      peerStates.set(peer, value === "connected" ? "接続完了" : value === "failed" ? "再接続中" : "接続中");
+      renderPeerStates();
+      if (value === "failed" || value === "disconnected") {
+        setTimeout(() => {
+          if (peers.get(peer) === pc && (pc.connectionState === "failed" || pc.connectionState === "disconnected")) {
+            pc.restartIce();
+          }
+        }, 1000);
+      }
+    };
+    pc.onnegotiationneeded = async () => {
+      try {
+        if (peer > selfTag) {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          ws.send(JSON.stringify({ type: "offer", to: peer, sdp: pc.localDescription }));
+        }
+      } catch (error) { console.warn("offer生成に失敗", error); }
+    };
+    renderPeerStates();
+    return pc;
+  }
+
+  function reconcilePeers(peerNames) {
+    for (const peer of peerNames) ensurePeer(peer);
+    for (const peer of [...peers.keys()]) {
+      if (!peerNames.includes(peer)) {
+        peers.get(peer).close();
+        peers.delete(peer);
+        peerStates.delete(peer);
+        audioNodes.delete(peer);
+      }
+    }
+    renderPeerStates();
+  }
+
+  async function handleSignal(message) {
+    if (!message.from) return;
+    const pc = ensurePeer(message.from);
+    if (!pc) return;
+    try {
+      if (message.type === "offer") {
+        await pc.setRemoteDescription(message.sdp);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: "answer", to: message.from, sdp: pc.localDescription }));
+      } else if (message.type === "answer") {
+        await pc.setRemoteDescription(message.sdp);
+      } else if (message.type === "ice" && message.candidate) {
+        await pc.addIceCandidate(message.candidate);
+      }
+    } catch (error) {
+      console.warn("シグナリング処理に失敗", error);
+    }
+  }
+
+  async function attachRemoteAudio(peer, stream) {
+    await ensureAudioContext();
+    if (audioNodes.has(peer)) return;
+    const source = audioContext.createMediaStreamSource(stream);
+    const gain = audioContext.createGain();
+    const panner = audioContext.createStereoPanner ? audioContext.createStereoPanner() : null;
+    gain.gain.value = 0;
+    if (panner) {
+      source.connect(gain).connect(panner).connect(audioContext.destination);
+    } else {
+      source.connect(gain).connect(audioContext.destination);
+    }
+    audioNodes.set(peer, { gain, panner });
+    updateGains();
+  }
+
+  function distance(a, b) {
+    return Math.sqrt((a.x-b.x)**2 + (a.y-b.y)**2 + (a.z-b.z)**2);
+  }
+
+  function normalizeDimension(value) {
+    return String(value || "").toLowerCase();
+  }
+
+  function updateGains() {
+    if (!audioContext) return;
+    const own = state.players && state.players[selfTag];
+    for (const [peer, nodes] of audioNodes) {
+      const remote = state.players && state.players[peer];
+      let value = 0;
+      let pan = 0;
+      if (state.radio) {
+        value = 1;
+      } else if (own && remote && own.position && remote.position) {
+        const ownDim = normalizeDimension(own.dimension);
+        const remoteDim = normalizeDimension(remote.dimension);
+        if (ownDim && remoteDim && ownDim !== remoteDim) {
+          value = 0;
+        } else {
+          const d = distance(own.position, remote.position);
+          value = d >= state.range ? 0 : Math.max(0, 1 - d / state.range);
+          const dx = remote.position.x - own.position.x;
+          const dz = remote.position.z - own.position.z;
+          const yRot = Number(own.yRot || 0) * Math.PI / 180;
+          const worldAngle = Math.atan2(dx, dz);
+          pan = Math.max(-1, Math.min(1, Math.sin(worldAngle - yRot)));
+        }
+      }
+      nodes.gain.gain.setTargetAtTime(value, audioContext.currentTime, 0.08);
+      if (nodes.panner) nodes.panner.pan.setTargetAtTime(pan, audioContext.currentTime, 0.08);
+    }
+  }
+
+  function renderState() {
+    $("range").textContent = `${state.range} ブロック`;
+    $("radio").textContent = state.radio ? "ON" : "OFF";
+    $("minecraft").textContent = state.minecraftActivity || (state.bedrockConnected ? "受信中" : "待機中");
+  }
+
+  function renderWorldTags() {
+    const select = $("worldTags");
+    const old = select.value;
+    const names = new Set(Object.keys(state.players || {}));
+    for (const peer of peers.keys()) names.add(peer);
+    select.innerHTML = '<option value="">ワールドのプレイヤーを選択</option>';
+    for (const name of [...names].sort((a,b) => a.localeCompare(b))) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    if ([...names].includes(old)) select.value = old;
+  }
+
+  function renderPeerStates() {
+    const container = $("peers");
+    container.innerHTML = "";
+    if (!peers.size) {
+      container.innerHTML = '<div class="peer-status"><span>参加者なし</span><span class="state">待機中</span></div>';
+      return;
+    }
+    for (const peer of peers.keys()) {
+      const row = document.createElement("div");
+      row.className = "peer-status";
+      row.innerHTML = `<span>${peer}</span><span class="state">${peerStates.get(peer) || "接続中"}</span>`;
+      container.appendChild(row);
+    }
+  }
+
+  function renderParticipants(peerNames) {
+    const container = $("participants");
+    container.innerHTML = "";
+    const names = [selfTag, ...peerNames].filter(Boolean);
+    if (!names.length) {
+      container.textContent = "参加者なし";
+      return;
+    }
+    for (const name of names) {
+      const nodes = audioNodes.get(name);
+      const value = nodes ? nodes.gain.gain.value : (name === selfTag ? 1 : 0);
+      const row = document.createElement("div");
+      row.className = "participant";
+      row.innerHTML = `<span>${name === selfTag ? "自分" : name}</span><progress max="1" value="${Math.min(1, Math.max(0, value))}"></progress>`;
+      container.appendChild(row);
+    }
+  }
+
+  $("worldTags").addEventListener("change", event => {
+    if (event.target.value) $("tag").value = event.target.value;
+  });
+  $("join").addEventListener("click", join);
+  $("mute").addEventListener("click", () => {
+    muted = !muted;
+    localStream?.getAudioTracks().forEach(track => track.enabled = !muted);
+    $("mute").textContent = muted ? "ミュート解除" : "ミュート";
+  });
+  $("radioOn").addEventListener("click", () => ws?.send(JSON.stringify({ type: "setRadio", radio: true })));
+  $("radioOff").addEventListener("click", () => ws?.send(JSON.stringify({ type: "setRadio", radio: false })));
+  $("statusButton").addEventListener("click", () => ws?.send(JSON.stringify({ type: "status" })));
+  $("rangeApply").addEventListener("click", () => {
+    const range = Number($("rangeInput").value);
+    if (ws && Number.isFinite(range) && range > 0) ws.send(JSON.stringify({ type: "setRange", range }));
+  });
+
+  $("command").value = `/wsserver ${bedrockUrl()}`;
+  $("copyCommand").addEventListener("click", async () => {
+    const text = `/wsserver ${bedrockUrl()}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      $("copyCommand").textContent = "コピーしました";
+    } catch {
+      $("command").select();
+      document.execCommand("copy");
+      $("copyCommand").textContent = "コピーしました";
+    }
+    setTimeout(() => $("copyCommand").textContent = "コマンドをコピー", 1500);
+  });
+
+  document.addEventListener("visibilitychange", async () => {
+    if (!document.hidden) {
+      await ensureAudioContext().catch(() => {});
+      if (ws?.readyState !== WebSocket.OPEN) connectWebSocket();
+    }
+  });
+  window.addEventListener("pageshow", () => ensureAudioContext().catch(() => {}));
+  window.addEventListener("online", () => connectWebSocket());
+  window.addEventListener("offline", () => setConnection("オフライン", "bad"));
+
+  waitForServerReady();
+})();
+</script>
+</body>
+</html>
