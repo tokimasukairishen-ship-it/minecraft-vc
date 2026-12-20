@@ -5,7 +5,9 @@ const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 const app = express();
-app.use(express.json({ limit: "16kb" }));
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
 app.get("/health", (req, res) => {
   res.status(200).send("OK");
 });
