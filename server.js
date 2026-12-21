@@ -64,7 +64,7 @@ const PAGE = `<!DOCTYPE html>
 
   <script>
     let ws, myId, myName, myChannel = "0", localStream, isMuted = false;
-    const peers = {}; // id -> { pc, audioEl, name, channel, dist, state }
+    const peers = {};
     const wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host;
 
     function playTestTone() {
