@@ -5,84 +5,67 @@ const WebSocket = require('ws');
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
-app.use(express.json());
+app.use(express.json({ limit: '64kb' }));
 
-const PAGE = `<!DOCTYPE html>
+const HTML_PAGE = `<!DOCTYPE html>
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>マイクラ近接VC（自動距離連動）</title>
+  <title>マイクラ近接VC</title>
   <style>
-    body { font-family: sans-serif; background: #0f1115; color: #fff; text-align: center; padding: 14px; margin: 0; }
-    .box { max-width: 420px; margin: 12px auto; background: #1a1d24; padding: 18px; border-radius: 14px; }
-    input, button, select { width: 100%; box-sizing: border-box; padding: 14px; font-size: 16px; border-radius: 10px; border: none; margin-top: 10px; }
-    input, select { background: #262b36; color: #fff; }
-    button { background: #00c853; color: #fff; font-weight: bold; }
-    button.mute { background: #ff3d00; margin-top: 16px; }
-    .status { font-size: 13px; color: #9aa0a6; margin-top: 8px; background: #13161c; padding: 10px; border-radius: 8px; }
-    .card { background: #232832; padding: 14px; margin-top: 12px; border-radius: 10px; text-align: left; }
-    .presets { display: flex; gap: 6px; margin-top: 8px; }
-    .presets button { margin-top: 0; padding: 8px; font-size: 12px; background: #374151; }
-    input[type="range"] { padding: 0; margin-top: 10px; accent-color: #00c853; }
-    .badge { font-size: 12px; padding: 4px 10px; border-radius: 12px; background: #2979ff; color: #fff; }
+    body { font-family: sans-serif; background: #121212; color: #fff; text-align: center; padding: 16px; margin: 0; }
+    .box { max-width: 400px; margin: 16px auto; background: #1e1e1e; padding: 20px; border-radius: 12px; }
+    input, button, select { width: 100%; box-sizing: border-box; padding: 14px; font-size: 16px; border-radius: 8px; border: none; margin-top: 10px; }
+    input, select { background: #2c2c2c; color: #fff; }
+    button { background: #2ecc71; color: #fff; font-weight: bold; }
+    button.mute { background: #e74c3c; margin-top: 15px; }
+    button.copy { background: #3498db; font-size: 14px; padding: 10px; }
+    .status { font-size: 12px; color: #aaa; margin-top: 8px; background: #252525; padding: 8px; border-radius: 6px; }
+    .card { background: #2a2a2a; padding: 12px; margin-top: 10px; border-radius: 8px; text-align: left; }
+    .vol-bar { height: 6px; background: #2ecc71; border-radius: 3px; margin-top: 6px; }
+    code { display: block; background: #111; padding: 8px; border-radius: 6px; font-size: 12px; word-break: break-all; margin-top: 6px; color: #2ecc71; }
   </style>
 </head>
 <body>
   <div class="box" id="login">
     <h2>🎙️ マイクラ近接VC</h2>
     <div class="status" id="connStatus">サーバー接続中...</div>
-    <input type="text" id="mcName" placeholder="マイクラのゲーマータグを入力">
+    <select id="playerSelect" onchange="document.getElementById('mcName').value=this.value" style="display:none;"></select>
+    <input type="text" id="mcName" placeholder="マイクラのゲーマータグ">
     <button onclick="joinVC()">通話に参加する</button>
+    <div style="margin-top:20px; text-align:left;">
+      <span style="font-size:12px; color:#aaa;">マイクラ用コマンド:</span>
+      <code id="wsCmd"></code>
+      <button class="copy" onclick="copyCmd()">コマンドをコピー</button>
+    </div>
   </div>
-
   <div class="box" id="room" style="display:none;">
-    <div style="display:flex; justify-content:space-between; align-items:center;">
-      <strong style="font-size:18px; color:#00e676;" id="myName"></strong>
-      <span class="badge" id="peerCount">参加者: 1人</span>
-    </div>
-    <div class="status" id="syncStatus">モード: 手動（マイクラ座標待機中）</div>
-
-    <div style="margin-top:12px; text-align:left;">
-      <label style="font-size:12px; color:#9aa0a6;">📻 無線チャンネル（同じ番号同士は距離無制限）:</label>
-      <select id="channelSelect" onchange="changeChannel()">
-        <option value="0">OFF（通常の近接距離モード）</option>
-        <option value="1">📻 チャンネル 1（全体・チームA）</option>
-        <option value="2">📻 チャンネル 2（チームB）</option>
-        <option value="3">📻 チャンネル 3（秘密無線）</option>
-      </select>
-    </div>
-
-    <div id="players" style="margin-top:10px;">
-      <p style="font-size:13px; color:#777;">他の人が同じURLを開いて参加すると表示されます</p>
-    </div>
-
+    <h3>接続中: <span id="myName" style="color:#2ecc71;"></span></h3>
+    <div class="status" id="roomConfig">通話範囲: 25m / 無線: OFF</div>
+    <div id="players"></div>
     <button class="mute" id="muteBtn" onclick="toggleMute()">マイク: ON（タップでミュート）</button>
   </div>
-
   <script>
-    let ws, myId, myName, myChannel = "0", isMuted = false, audioCtx, autoMode = false;
-    const peers = {}; // id -> { name, channel, dist, nextTime }
-    let latestPos = {};
+    let MAX_DIST = 25, RADIO_MODE = false, ws, myId, myName, localStream, isMuted = false;
+    const peers = {}, audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     const wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host;
-
+    document.getElementById('wsCmd').innerText = '/wsserver ' + wsUrl;
+    function copyCmd() { navigator.clipboard.writeText(document.getElementById('wsCmd').innerText); alert('コピーしました'); }
     function connectWS() {
       ws = new WebSocket(wsUrl);
-      ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
-        document.getElementById('connStatus').innerText = '✅ サーバー接続完了！参加できます';
-        document.getElementById('connStatus').style.color = '#00e676';
-        if (myName) ws.send(JSON.stringify({ type: 'join', name: myName, channel: myChannel }));
+        document.getElementById('connStatus').innerText = '✅ サーバー接続完了';
+        document.getElementById('connStatus').style.color = '#2ecc71';
+        if (myName) ws.send(JSON.stringify({ type: 'join', name: myName }));
       };
-      ws.onmessage = (e) => {
-        if (typeof e.data === 'string') {
-          const msg = JSON.parse(e.data);
-          if (msg.type === 'welcome') myId = msg.id;
-          if (msg.type === 'peers') syncPeers(msg.peers);
-          if (msg.type === 'positions') handlePositions(msg.data);
-        } else if (e.data instanceof ArrayBuffer) {
-          playIncomingAudio(e.data);
-        }
+      ws.onmessage = async (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'welcome') { myId = msg.id; MAX_DIST = msg.maxDist || 25; RADIO_MODE = !!msg.radio; updateConfigUI(); }
+        if (msg.type === 'config') { MAX_DIST = msg.maxDist; RADIO_MODE = msg.radio; updateConfigUI(); }
+        if (msg.type === 'peers') msg.peers.forEach(p => { if (p.id !== myId && !peers[p.id]) createPeer(p.id, p.name, true); });
+        if (msg.type === 'signal') handleSignal(msg);
+        if (msg.type === 'positions') { updateDropdown(msg.data); if (myName) updateVolumes(msg.data); }
       };
       ws.onclose = () => {
         document.getElementById('connStatus').innerText = '再接続中...';
@@ -90,238 +73,167 @@ const PAGE = `<!DOCTYPE html>
       };
     }
     connectWS();
-    setInterval(() => { if (ws && ws.readyState === 1) ws.send('{"type":"ping"}'); }, 15000);
-
-    function handlePositions(posMap) {
-      latestPos = posMap || {};
-      if (Object.keys(latestPos).length > 0 && !autoMode) {
-        autoMode = true;
-        document.getElementById('syncStatus').innerText = '🟢 マイクラの距離と自動連動中！';
-        document.getElementById('syncStatus').style.color = '#00e676';
-        renderPlayers();
-      }
-      const me = latestPos[myName];
-      if (!me) return;
-      for (const [id, p] of Object.entries(peers)) {
-        const target = latestPos[p.name];
-        if (target) {
-          if (me.dim !== target.dim) {
-            p.dist = 30;
-          } else {
-            const d = Math.hypot(me.x - target.x, me.y - target.y, me.z - target.z);
-            p.dist = Math.min(30, Math.round(d));
-          }
-          const lbl = document.getElementById('lbl-' + id);
-          if (lbl) lbl.innerText = getStatusText(p);
-        }
+    setInterval(() => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' })); }, 15000);
+    function updateDropdown(list) {
+      const sel = document.getElementById('playerSelect');
+      if (list.length > 0) {
+        sel.style.display = 'block';
+        const cur = sel.value;
+        sel.innerHTML = '<option value="">-- プレイヤー選択 --</option>' + list.map(p => '<option value="' + p.name + '">' + p.name + '</option>').join('');
+        sel.value = cur;
       }
     }
-
+    function updateConfigUI() { document.getElementById('roomConfig').innerText = '通話範囲: ' + MAX_DIST + 'm / 無線: ' + (RADIO_MODE ? 'ON' : 'OFF'); }
     async function joinVC() {
       myName = document.getElementById('mcName').value.trim();
       if (!myName) return alert('名前を入力してください');
-
       try {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
         await audioCtx.resume();
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
-        });
-
-        const source = audioCtx.createMediaStreamSource(stream);
-        const processor = audioCtx.createScriptProcessor(2048, 1, 1);
-
-        processor.onaudioprocess = (e) => {
-          if (isMuted || !ws || ws.readyState !== 1 || !myId) return;
-          const input = e.inputBuffer.getChannelData(0);
-          const buf = new ArrayBuffer(16 + input.length * 2);
-          const idView = new Uint8Array(buf, 0, 16);
-          for (let i = 0; i < Math.min(myId.length, 16); i++) idView[i] = myId.charCodeAt(i);
-          const pcmView = new Int16Array(buf, 16);
-          for (let i = 0; i < input.length; i++) {
-            const s = Math.max(-1, Math.min(1, input[i]));
-            pcmView[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-          }
-          ws.send(buf);
-        };
-
-        source.connect(processor);
-        processor.connect(audioCtx.destination);
-      } catch (err) {
-        return alert('マイクが許可されませんでした。ChromeまたはSafariで開き、マイクを許可してください。');
-      }
-
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      } catch (e) { return alert('マイク許可が必要です'); }
       document.getElementById('login').style.display = 'none';
       document.getElementById('room').style.display = 'block';
       document.getElementById('myName').innerText = myName;
-      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'join', name: myName, channel: myChannel }));
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'join', name: myName }));
     }
-
-    function playIncomingAudio(buf) {
-      if (!audioCtx || buf.byteLength <= 16) return;
-      const idBytes = new Uint8Array(buf, 0, 16);
-      let senderId = '';
-      for (let i = 0; i < 16 && idBytes[i] !== 0; i++) senderId += String.fromCharCode(idBytes[i]);
-
-      const peer = peers[senderId];
-      if (!peer) return;
-
-      const isRadio = (myChannel !== "0" && myChannel === peer.channel);
-      const vol = isRadio ? 1.0 : Math.max(0, 1 - peer.dist / 30);
-      if (vol <= 0.01) return;
-
-      const pcm = new Int16Array(buf, 16);
-      const audioBuf = audioCtx.createBuffer(1, pcm.length, 16000);
-      const channelData = audioBuf.getChannelData(0);
-      for (let i = 0; i < pcm.length; i++) {
-        channelData[i] = (pcm[i] / 0x8000) * vol;
-      }
-
-      const src = audioCtx.createBufferSource();
-      src.buffer = audioBuf;
-      src.connect(audioCtx.destination);
-
-      const now = audioCtx.currentTime;
-      if (!peer.nextTime || peer.nextTime < now) peer.nextTime = now;
-      src.start(peer.nextTime);
-      peer.nextTime += audioBuf.duration;
-    }
-
-    function changeChannel() {
-      myChannel = document.getElementById('channelSelect').value;
-      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'update', channel: myChannel }));
-      renderPlayers();
-    }
-
     function toggleMute() {
       isMuted = !isMuted;
+      localStream.getAudioTracks()[0].enabled = !isMuted;
       const btn = document.getElementById('muteBtn');
-      btn.innerText = isMuted ? 'マイク: ミュート中（タップで解除）' : 'マイク: ON（タップでミュート）';
-      btn.style.background = isMuted ? '#616161' : '#ff3d00';
+      btn.innerText = isMuted ? 'マイク: ミュート中' : 'マイク: ON（タップでミュート）';
+      btn.style.background = isMuted ? '#7f8c8d' : '#e74c3c';
     }
-
-    function syncPeers(list) {
-      document.getElementById('peerCount').innerText = '参加者: ' + list.length + '人';
-      const activeIds = new Set(list.map(p => p.id));
-      for (const id of Object.keys(peers)) {
-        if (!activeIds.has(id)) delete peers[id];
+    async function createPeer(id, name, init) {
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:google.com' }, { urls: 'stun:google.com' }] });
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+      const gainNode = audioCtx.createGain();
+      gainNode.gain.value = 0;
+      gainNode.connect(audioCtx.destination);
+      peers[id] = { pc, gainNode, name };
+      pc.ontrack = (e) => {
+        audioCtx.createMediaStreamSource(e.streams[0]).connect(gainNode);
+        const a = new Audio(); a.srcObject = e.streams[0]; a.muted = true; a.play().catch(() => {});
+      };
+      pc.onicecandidate = (e) => { if (e.candidate) ws.send(JSON.stringify({ type: 'signal', target: id, signal: { candidate: e.candidate } })); };
+      if (init) {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        ws.send(JSON.stringify({ type: 'signal', target: id, signal: { sdp: pc.localDescription } }));
       }
-      list.forEach(p => {
-        if (p.id === myId) return;
-        if (!peers[p.id]) {
-          peers[p.id] = { name: p.name, channel: p.channel || "0", dist: 0, nextTime: 0 };
-        } else {
-          peers[p.id].channel = p.channel || "0";
+    }
+    async function handleSignal(msg) {
+      if (!peers[msg.sender]) await createPeer(msg.sender, msg.senderName, false);
+      const pc = peers[msg.sender].pc;
+      if (msg.signal.sdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.signal.sdp));
+        if (msg.signal.sdp.type === 'offer') {
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          ws.send(JSON.stringify({ type: 'signal', target: msg.sender, signal: { sdp: pc.localDescription } }));
         }
-      });
-      renderPlayers();
+      } else if (msg.signal.candidate) await pc.addIceCandidate(new RTCIceCandidate(msg.signal.candidate));
     }
-
-    function setDist(id, val) {
-      if (peers[id]) {
-        peers[id].dist = parseInt(val, 10);
-        const label = document.getElementById('lbl-' + id);
-        const slider = document.getElementById('sld-' + id);
-        if (label) label.innerText = getStatusText(peers[id]);
-        if (slider) slider.value = peers[id].dist;
-      }
-    }
-
-    function getStatusText(p) {
-      if (myChannel !== "0" && myChannel === p.channel) return '📻 無線ch' + p.channel + ' (100%)';
-      const vol = Math.round(Math.max(0, 1 - p.dist / 30) * 100);
-      return p.dist === 0 ? '🟢 近く (100%)' : p.dist + 'm (' + vol + '%)';
-    }
-
-    function renderPlayers() {
-      const container = document.getElementById('players');
-      const list = Object.entries(peers);
-      if (list.length === 0) {
-        container.innerHTML = '<p style="font-size:13px; color:#777;">他の人が同じURLを開いて参加すると表示されます</p>';
-        return;
-      }
-      container.innerHTML = '';
-      list.forEach(([id, p]) => {
-        const manualUI = autoMode ? '' : \`
-          <input type="range" id="sld-\${id}" min="0" max="30" value="\${p.dist}" oninput="setDist('\${id}', this.value)">
-          <div class="presets">
-            <button onclick="setDist('\${id}', 0)">🗣️ 近く (100%)</button>
-            <button onclick="setDist('\${id}', 15)">🚶 少し離れる (50%)</button>
-            <button onclick="setDist('\${id}', 30)">🔇 遠い (0%)</button>
-          </div>\`;
-        container.innerHTML += \`
-          <div class="card">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-              <strong>\${p.name}</strong>
-              <span id="lbl-\${id}" style="font-size:13px; color:#00e676;">\${getStatusText(p)}</span>
-            </div>
-            \${manualUI}
-          </div>\`;
+    function updateVolumes(pos) {
+      const me = pos.find(p => p.name === myName), c = document.getElementById('players');
+      c.innerHTML = '';
+      Object.values(peers).forEach(p => {
+        const t = pos.find(x => x.name === p.name);
+        let vol = 0, label = '待機中...';
+        if (RADIO_MODE) { vol = 1; label = '無線 (100%)'; }
+        else if (me && t && me.dim === t.dim) {
+          const d = Math.hypot(me.x - t.x, me.y - t.y, me.z - t.z);
+          vol = Math.max(0, 1 - d / MAX_DIST);
+          label = Math.round(d) + 'm (' + Math.round(vol * 100) + '%)';
+        }
+        p.gainNode.gain.setTargetAtTime(vol, audioCtx.currentTime, 0.1);
+        c.innerHTML += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + p.name + '</strong><span>' + label + '</span></div><div class="vol-bar" style="width:' + (vol * 100) + '%;"></div></div>';
       });
     }
   </script>
 </body>
 </html>`;
 
-const clients = new Map();
-const positions = {};
-
-app.get('/', (_, res) => res.type('html').send(PAGE));
-app.get('/health', (_, res) => res.send('OK'));
-
-// マイクラ中継アプリから座標データを受け取る窓口
-app.post('/pos', (req, res) => {
-  const body = req.body;
-  if (body?.header?.eventName === 'PlayerTravelled' && body?.body?.player) {
-    const p = body.body.player;
-    if (p.name && p.position) {
-      positions[p.name] = { x: p.position.x, y: p.position.y, z: p.position.z, dim: p.dimension || 0 };
-      broadcast({ type: 'positions', data: positions });
-    }
-  } else if (Array.isArray(body)) {
-    body.forEach(p => { if (p.name) positions[p.name] = p; });
-    broadcast({ type: 'positions', data: positions });
+app.get('/', (req, res) => res.type('html').send(HTML_PAGE));
+app.get('/health', (req, res) => res.status(200).send('OK'));
+app.post('/coordinates', (req, res) => {
+  if (!Array.isArray(req.body) || req.body.length > 100 || !req.body.every((p) =>
+    p && typeof p.name === 'string' &&
+    Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z) &&
+    Number.isInteger(p.dim)
+  )) {
+    return res.status(400).json({ error: 'invalid coordinates payload' });
   }
-  res.sendStatus(200);
+
+  const now = Date.now();
+  for (const p of req.body) playerPositions.set(p.name, { x: p.x, y: p.y, z: p.z, dim: p.dim, updatedAt: now });
+  const list = [];
+  for (const [name, pos] of playerPositions.entries()) if (now - pos.updatedAt < 10000) list.push({ name, ...pos });
+  broadcast({ type: 'positions', data: list });
+  return res.status(200).json({ ok: true });
 });
 
-wss.on('connection', (ws) => {
-  const id = Math.random().toString(36).slice(2, 10);
-  clients.set(ws, { id, name: null, channel: "0" });
+const playerPositions = new Map(), clients = new Map();
+let mcSocket = null, maxDistance = 25, radioMode = false;
 
-  ws.on('message', (data, isBinary) => {
-    if (isBinary) {
-      for (const client of wss.clients) {
-        if (client !== ws && client.readyState === WebSocket.OPEN) {
-          client.send(data, { binary: true });
-        }
-      }
-      return;
-    }
+wss.on('connection', (ws) => {
+  const clientId = Math.random().toString(36).substring(2, 9);
+  clients.set(ws, { id: clientId, name: null });
+  ["PlayerTravelled", "PlayerMessage"].forEach((ev, i) => {
+    ws.send(JSON.stringify({ header: { requestId: '00000000-0000-0000-0000-00000000000' + (i + 1), messagePurpose: 'subscribe', version: 1, messageType: 'commandRequest' }, body: { eventName: ev } }));
+  });
+  ws.on('message', (m) => {
     try {
-      const msg = JSON.parse(data.toString());
+      const msg = JSON.parse(m), ev = msg.header?.eventName;
       if (msg.type === 'ping') return;
+      if (ev === 'PlayerTravelled' && msg.body?.player) {
+        mcSocket = ws;
+        const p = msg.body.player;
+        if (p.name && p.position) {
+          playerPositions.set(p.name, { x: p.position.x, y: p.position.y, z: p.position.z, dim: p.dimension || 0, updatedAt: Date.now() });
+          const list = [], now = Date.now();
+          for (const [n, pos] of playerPositions.entries()) if (now - pos.updatedAt < 10000) list.push({ name: n, ...pos });
+          broadcast({ type: 'positions', data: list });
+        }
+        return;
+      }
+      const raw = msg.body?.message || msg.body?.statusMessage || '';
+      if (raw.includes('vc:')) {
+        mcSocket = ws;
+        const match = raw.match(/vc:([a-zA-Z0-9_]+)(?:\s+([^\s"]+))?/);
+        if (match) {
+          const [, act, arg] = match;
+          if (act === 'range' && arg && !isNaN(arg)) { maxDistance = Math.max(1, parseInt(arg, 10)); broadcast({ type: 'config', maxDist: maxDistance, radio: radioMode }); }
+          else if (act === 'radio') { radioMode = (arg === 'on'); broadcast({ type: 'config', maxDist: maxDistance, radio: radioMode }); }
+          else if (act === 'status' && mcSocket) sendMc(mcSocket, `tellraw @a {"rawtext":[{"text":"§a[近接VC] §f接続:${getPeers().length}人 / 距離:${maxDistance}m / 無線:${radioMode ? 'ON' : 'OFF'}"}]}`);
+        }
+        return;
+      }
       if (msg.type === 'join') {
-        clients.set(ws, { id, name: msg.name, channel: msg.channel || "0" });
-        ws.send(JSON.stringify({ type: 'welcome', id }));
-        broadcastPeers();
-      } else if (msg.type === 'update') {
-        const cur = clients.get(ws);
-        if (cur) { cur.channel = msg.channel || "0"; broadcastPeers(); }
+        clients.set(ws, { id: clientId, name: msg.name });
+        ws.send(JSON.stringify({ type: 'welcome', id: clientId, maxDist: maxDistance, radio: radioMode }));
+        broadcast({ type: 'peers', peers: getPeers() });
+      } else if (msg.type === 'signal') {
+        for (const [cWs, info] of clients.entries()) {
+          if (info.id === msg.target && cWs.readyState === WebSocket.OPEN) {
+            cWs.send(JSON.stringify({ type: 'signal', sender: clientId, senderName: clients.get(ws).name, signal: msg.signal }));
+          }
+        }
       }
     } catch (e) {}
   });
-
-  ws.on('close', () => { clients.delete(ws); broadcastPeers(); });
+  ws.on('close', () => { clients.delete(ws); broadcast({ type: 'peers', peers: getPeers() }); });
 });
 
-function broadcast(obj) {
-  const str = JSON.stringify(obj);
-  for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(str);
-}
+setInterval(() => {
+  if (mcSocket && mcSocket.readyState === WebSocket.OPEN) {
+    mcSocket.ping();
+  }
+}, 15000);
 
-function broadcastPeers() {
-  broadcast({ type: 'peers', peers: Array.from(clients.values()).filter(c => c.name) });
+function sendMc(ws, cmd) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ header: { requestId: Math.random().toString(36).slice(2), messagePurpose: 'commandRequest', version: 1, messageType: 'commandRequest' }, body: { origin: { type: 'player' }, commandLine: cmd, version: 1 } }));
 }
+function getPeers() { return Array.from(clients.values()).filter(c => c.name); }
+function broadcast(d) { const s = JSON.stringify(d); for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(s); }
 
 server.listen(process.env.PORT || 3000);
