@@ -11,15 +11,15 @@ const PAGE = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>マイクラ近接VC（ブラウザ完結版）</title>
+  <title>マイクラ近接VC</title>
   <style>
     body { font-family: sans-serif; background: #0f1115; color: #fff; text-align: center; padding: 14px; margin: 0; }
-    .box { max-width: 420px; margin: 12px auto; background: #1a1d24; padding: 18px; border-radius: 14px; box-shadow: 0 6px 20px rgba(0,0,0,0.4); }
+    .box { max-width: 420px; margin: 12px auto; background: #1a1d24; padding: 18px; border-radius: 14px; }
     input, button, select { width: 100%; box-sizing: border-box; padding: 13px; font-size: 16px; border-radius: 10px; border: none; margin-top: 10px; }
     input, select { background: #262b36; color: #fff; }
-    button { background: #00c853; color: #fff; font-weight: bold; cursor: pointer; }
-    button:active { opacity: 0.8; }
+    button { background: #00c853; color: #fff; font-weight: bold; }
     button.mute { background: #ff3d00; margin-top: 16px; }
+    button.test { background: #2979ff; font-size: 13px; padding: 10px; margin-top: 10px; }
     .status { font-size: 12px; color: #9aa0a6; margin-top: 8px; background: #13161c; padding: 8px; border-radius: 8px; }
     .card { background: #232832; padding: 14px; margin-top: 12px; border-radius: 10px; text-align: left; }
     .presets { display: flex; gap: 6px; margin-top: 8px; }
@@ -31,9 +31,10 @@ const PAGE = `<!DOCTYPE html>
 <body>
   <div class="box" id="login">
     <h2>🎙️ マイクラ近接VC</h2>
-    <div class="status" id="connStatus">サーバー接続中...（初回は最大50秒かかります）</div>
-    <input type="text" id="mcName" placeholder="プレイヤー名（ニックネームOK）">
+    <div class="status" id="connStatus">サーバー接続中...</div>
+    <input type="text" id="mcName" placeholder="プレイヤー名を入力">
     <button onclick="joinVC()">通話に参加する</button>
+    <button class="test" onclick="playTestTone()">🔊 自分のスピーカー音テスト</button>
   </div>
 
   <div class="box" id="room" style="display:none;">
@@ -43,7 +44,7 @@ const PAGE = `<!DOCTYPE html>
     </div>
 
     <div style="margin-top:12px; text-align:left;">
-      <label style="font-size:12px; color:#9aa0a6;">📻 無線チャンネル（同じch同士は距離無制限で通話）:</label>
+      <label style="font-size:12px; color:#9aa0a6;">📻 無線チャンネル（同じch同士は距離無制限）:</label>
       <select id="channelSelect" onchange="changeChannel()">
         <option value="0">OFF（通常の近接距離モード）</option>
         <option value="1">📻 チャンネル 1（全体・チームA）</option>
@@ -53,17 +54,30 @@ const PAGE = `<!DOCTYPE html>
     </div>
 
     <div id="players" style="margin-top:10px;">
-      <p style="font-size:13px; color:#777;">他のメンバーが参加するとここに表示されます</p>
+      <p style="font-size:13px; color:#777;">他の人が同じURLを開いて参加すると表示されます</p>
     </div>
 
     <button class="mute" id="muteBtn" onclick="toggleMute()">マイク: ON（タップでミュート）</button>
   </div>
 
+  <div id="audioContainer" style="display:none;"></div>
+
   <script>
     let ws, myId, myName, myChannel = "0", localStream, isMuted = false;
-    const peers = {}; // id -> { pc, gainNode, filterNode, name, channel, dist }
-    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const peers = {}; // id -> { pc, audioEl, name, channel, dist, state }
     const wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host;
+
+    function playTestTone() {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 523.25;
+      gain.gain.value = 0.2;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      setTimeout(() => { osc.stop(); ctx.close(); }, 300);
+    }
 
     function connectWS() {
       ws = new WebSocket(wsUrl);
@@ -90,12 +104,11 @@ const PAGE = `<!DOCTYPE html>
       myName = document.getElementById('mcName').value.trim();
       if (!myName) return alert('名前を入力してください');
       try {
-        await audioCtx.resume();
         localStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         });
       } catch (e) {
-        return alert('マイクの使用を許可してください');
+        return alert('マイクが許可されませんでした。ChromeまたはSafariで開き、マイクを許可してください。');
       }
       document.getElementById('login').style.display = 'none';
       document.getElementById('room').style.display = 'block';
@@ -123,15 +136,14 @@ const PAGE = `<!DOCTYPE html>
       document.getElementById('peerCount').innerText = '参加者: ' + list.length + '人';
       const activeIds = new Set(list.map(p => p.id));
 
-      // 退出した人を削除
       for (const id of Object.keys(peers)) {
         if (!activeIds.has(id)) {
           peers[id].pc.close();
+          if (peers[id].audioEl) peers[id].audioEl.remove();
           delete peers[id];
         }
       }
 
-      // 新規参加者を接続・チャンネル情報更新
       list.forEach(p => {
         if (p.id === myId) return;
         if (!peers[p.id]) {
@@ -148,29 +160,32 @@ const PAGE = `<!DOCTYPE html>
       const pc = new RTCPeerConnection({
         iceServers: [
           { urls: 'stun:google.com' },
+          { urls: 'stun:google.com' },
+          { urls: 'stun:google.com' },
           { urls: 'stun:google.com' }
         ]
       });
       localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
 
-      const gainNode = audioCtx.createGain();
-      const filterNode = audioCtx.createBiquadFilter();
-      filterNode.type = 'allpass';
-      filterNode.frequency.value = 1000;
-      gainNode.gain.value = 1.0;
+      const audioEl = document.createElement('audio');
+      audioEl.autoplay = true;
+      audioEl.playsInline = true;
+      audioEl.volume = 1.0;
+      document.getElementById('audioContainer').appendChild(audioEl);
 
-      gainNode.connect(filterNode);
-      filterNode.connect(audioCtx.destination);
+      peers[targetId] = { pc, audioEl, name: targetName, channel: targetCh, dist: 0, state: '🟡 接続中...' };
 
-      peers[targetId] = { pc, gainNode, filterNode, name: targetName, channel: targetCh, dist: 0 };
+      pc.onconnectionstatechange = () => {
+        if (!peers[targetId]) return;
+        if (pc.connectionState === 'connected') peers[targetId].state = '🟢 通話OK';
+        else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') peers[targetId].state = '🔴 再接続中';
+        renderPlayers();
+      };
 
       pc.ontrack = (e) => {
-        const src = audioCtx.createMediaStreamSource(e.streams[0]);
-        src.connect(gainNode);
-        const audio = new Audio();
-        audio.srcObject = e.streams[0];
-        audio.muted = true;
-        audio.play().catch(() => {});
+        audioEl.srcObject = e.streams[0];
+        audioEl.play().catch(() => {});
+        applyAudio(targetId);
       };
 
       pc.onicecandidate = (e) => {
@@ -213,17 +228,9 @@ const PAGE = `<!DOCTYPE html>
 
     function applyAudio(id) {
       const p = peers[id];
-      if (!p) return;
+      if (!p || !p.audioEl) return;
       const isRadio = (myChannel !== "0" && myChannel === p.channel);
-      if (isRadio) {
-        p.gainNode.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.08);
-        p.filterNode.type = 'bandpass';
-        p.filterNode.frequency.setTargetAtTime(1200, audioCtx.currentTime, 0.08);
-      } else {
-        const vol = Math.max(0, 1 - p.dist / 30);
-        p.gainNode.gain.setTargetAtTime(vol, audioCtx.currentTime, 0.08);
-        p.filterNode.type = 'allpass';
-      }
+      p.audioEl.volume = isRadio ? 1.0 : Math.max(0, 1 - p.dist / 30);
     }
 
     function getStatusText(p) {
@@ -236,7 +243,7 @@ const PAGE = `<!DOCTYPE html>
       const container = document.getElementById('players');
       const list = Object.entries(peers);
       if (list.length === 0) {
-        container.innerHTML = '<p style="font-size:13px; color:#777;">他のメンバーが参加するとここに表示されます</p>';
+        container.innerHTML = '<p style="font-size:13px; color:#777;">他の人が同じURLを開いて参加すると表示されます</p>';
         return;
       }
       container.innerHTML = '';
@@ -245,7 +252,7 @@ const PAGE = `<!DOCTYPE html>
         container.innerHTML += \`
           <div class="card">
             <div style="display:flex; justify-content:space-between; align-items:center;">
-              <strong>\${p.name}</strong>
+              <strong>\${p.name} <span style="font-size:11px; font-weight:normal;">(\${p.state})</span></strong>
               <span id="lbl-\${id}" style="font-size:13px; color:#00e676;">\${getStatusText(p)}</span>
             </div>
             <input type="range" id="sld-\${id}" min="0" max="30" value="\${p.dist}" oninput="setDist('\${id}', this.value)">
