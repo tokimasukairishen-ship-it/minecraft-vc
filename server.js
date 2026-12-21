@@ -66,9 +66,13 @@ const HTML_PAGE = `<!DOCTYPE html>
         if (msg.type === 'signal') handleSignal(msg);
         if (msg.type === 'positions') { updateDropdown(msg.data); if (myName) updateVolumes(msg.data); }
       };
-      ws.onclose = () => setTimeout(connectWS, 3000);
+      ws.onclose = () => {
+        document.getElementById('connStatus').innerText = '再接続中...';
+        setTimeout(connectWS, 2000);
+      };
     }
     connectWS();
+    setInterval(() => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' })); }, 15000);
     function updateDropdown(list) {
       const sel = document.getElementById('playerSelect');
       if (list.length > 0) {
@@ -163,6 +167,7 @@ wss.on('connection', (ws) => {
   ws.on('message', (m) => {
     try {
       const msg = JSON.parse(m), ev = msg.header?.eventName;
+      if (msg.type === 'ping') return;
       if (ev === 'PlayerTravelled' && msg.body?.player) {
         mcSocket = ws;
         const p = msg.body.player;
@@ -201,6 +206,12 @@ wss.on('connection', (ws) => {
   });
   ws.on('close', () => { clients.delete(ws); broadcast({ type: 'peers', peers: getPeers() }); });
 });
+
+setInterval(() => {
+  if (mcSocket && mcSocket.readyState === WebSocket.OPEN) {
+    mcSocket.ping();
+  }
+}, 15000);
 
 function sendMc(ws, cmd) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ header: { requestId: Math.random().toString(36).slice(2), messagePurpose: 'commandRequest', version: 1, messageType: 'commandRequest' }, body: { origin: { type: 'player' }, commandLine: cmd, version: 1 } }));
