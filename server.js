@@ -6,217 +6,119 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-const HTML_PAGE = `<!DOCTYPE html>
-<html lang="ja">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>マイクラ近接VC</title>
-  <style>
-    body { font-family: sans-serif; background: #121212; color: #fff; text-align: center; padding: 16px; margin: 0; }
-    .box { max-width: 400px; margin: 16px auto; background: #1e1e1e; padding: 20px; border-radius: 12px; }
-    input, button, select { width: 100%; box-sizing: border-box; padding: 14px; font-size: 16px; border-radius: 8px; border: none; margin-top: 10px; }
-    input, select { background: #2c2c2c; color: #fff; }
-    button { background: #2ecc71; color: #fff; font-weight: bold; }
-    button.mute { background: #e74c3c; margin-top: 15px; }
-    button.copy { background: #3498db; font-size: 14px; padding: 10px; }
-    .status { font-size: 12px; color: #aaa; margin-top: 8px; background: #252525; padding: 8px; border-radius: 6px; }
-    .card { background: #2a2a2a; padding: 12px; margin-top: 10px; border-radius: 8px; text-align: left; }
-    .vol-bar { height: 6px; background: #2ecc71; border-radius: 3px; margin-top: 6px; }
-    code { display: block; background: #111; padding: 8px; border-radius: 6px; font-size: 12px; word-break: break-all; margin-top: 6px; color: #2ecc71; }
-  </style>
-</head>
-<body>
-  <div class="box" id="login">
-    <h2>🎙️ マイクラ近接VC</h2>
-    <div class="status" id="connStatus">サーバー接続中...</div>
-    <select id="playerSelect" onchange="document.getElementById('mcName').value=this.value" style="display:none;"></select>
-    <input type="text" id="mcName" placeholder="マイクラのゲーマータグ">
-    <button onclick="joinVC()">通話に参加する</button>
-    <div style="margin-top:20px; text-align:left;">
-      <span style="font-size:12px; color:#aaa;">マイクラ用コマンド:</span>
-      <code id="wsCmd"></code>
-      <button class="copy" onclick="copyCmd()">コマンドをコピー</button>
-    </div>
-  </div>
-  <div class="box" id="room" style="display:none;">
-    <h3>接続中: <span id="myName" style="color:#2ecc71;"></span></h3>
-    <div class="status" id="roomConfig">通話範囲: 25m / 無線: OFF</div>
-    <div id="players"></div>
-    <button class="mute" id="muteBtn" onclick="toggleMute()">マイク: ON（タップでミュート）</button>
-  </div>
-  <script>
-    let MAX_DIST = 25, RADIO_MODE = false, ws, myId, myName, localStream, isMuted = false;
-    const peers = {}, audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host;
-    document.getElementById('wsCmd').innerText = '/wsserver ' + wsUrl;
-    function copyCmd() { navigator.clipboard.writeText(document.getElementById('wsCmd').innerText); alert('コピーしました'); }
-    function connectWS() {
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => {
-        document.getElementById('connStatus').innerText = '✅ サーバー接続完了';
-        document.getElementById('connStatus').style.color = '#2ecc71';
-        if (myName) ws.send(JSON.stringify({ type: 'join', name: myName }));
-      };
-      ws.onmessage = async (e) => {
-        const msg = JSON.parse(e.data);
-        if (msg.type === 'welcome') { myId = msg.id; MAX_DIST = msg.maxDist || 25; RADIO_MODE = !!msg.radio; updateConfigUI(); }
-        if (msg.type === 'config') { MAX_DIST = msg.maxDist; RADIO_MODE = msg.radio; updateConfigUI(); }
-        if (msg.type === 'peers') msg.peers.forEach(p => { if (p.id !== myId && !peers[p.id]) createPeer(p.id, p.name, true); });
-        if (msg.type === 'signal') handleSignal(msg);
-        if (msg.type === 'positions') { updateDropdown(msg.data); if (myName) updateVolumes(msg.data); }
-      };
-      ws.onclose = () => {
-        document.getElementById('connStatus').innerText = '再接続中...';
-        setTimeout(connectWS, 2000);
-      };
-    }
-    connectWS();
-    setInterval(() => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' })); }, 15000);
-    function updateDropdown(list) {
-      const sel = document.getElementById('playerSelect');
-      if (list.length > 0) {
-        sel.style.display = 'block';
-        const cur = sel.value;
-        sel.innerHTML = '<option value="">-- プレイヤー選択 --</option>' + list.map(p => '<option value="' + p.name + '">' + p.name + '</option>').join('');
-        sel.value = cur;
-      }
-    }
-    function updateConfigUI() { document.getElementById('roomConfig').innerText = '通話範囲: ' + MAX_DIST + 'm / 無線: ' + (RADIO_MODE ? 'ON' : 'OFF'); }
-    async function joinVC() {
-      myName = document.getElementById('mcName').value.trim();
-      if (!myName) return alert('名前を入力してください');
-      try {
-        await audioCtx.resume();
-        localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      } catch (e) { return alert('マイク許可が必要です'); }
-      document.getElementById('login').style.display = 'none';
-      document.getElementById('room').style.display = 'block';
-      document.getElementById('myName').innerText = myName;
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'join', name: myName }));
-    }
-    function toggleMute() {
-      isMuted = !isMuted;
-      localStream.getAudioTracks()[0].enabled = !isMuted;
-      const btn = document.getElementById('muteBtn');
-      btn.innerText = isMuted ? 'マイク: ミュート中' : 'マイク: ON（タップでミュート）';
-      btn.style.background = isMuted ? '#7f8c8d' : '#e74c3c';
-    }
-    async function createPeer(id, name, init) {
-      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:google.com' }, { urls: 'stun:google.com' }] });
-      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
-      const gainNode = audioCtx.createGain();
-      gainNode.gain.value = 0;
-      gainNode.connect(audioCtx.destination);
-      peers[id] = { pc, gainNode, name };
-      pc.ontrack = (e) => {
-        audioCtx.createMediaStreamSource(e.streams[0]).connect(gainNode);
-        const a = new Audio(); a.srcObject = e.streams[0]; a.muted = true; a.play().catch(() => {});
-      };
-      pc.onicecandidate = (e) => { if (e.candidate) ws.send(JSON.stringify({ type: 'signal', target: id, signal: { candidate: e.candidate } })); };
-      if (init) {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        ws.send(JSON.stringify({ type: 'signal', target: id, signal: { sdp: pc.localDescription } }));
-      }
-    }
-    async function handleSignal(msg) {
-      if (!peers[msg.sender]) await createPeer(msg.sender, msg.senderName, false);
-      const pc = peers[msg.sender].pc;
-      if (msg.signal.sdp) {
-        await pc.setRemoteDescription(new RTCSessionDescription(msg.signal.sdp));
-        if (msg.signal.sdp.type === 'offer') {
-          const ans = await pc.createAnswer();
-          await pc.setLocalDescription(ans);
-          ws.send(JSON.stringify({ type: 'signal', target: msg.sender, signal: { sdp: pc.localDescription } }));
-        }
-      } else if (msg.signal.candidate) await pc.addIceCandidate(new RTCIceCandidate(msg.signal.candidate));
-    }
-    function updateVolumes(pos) {
-      const me = pos.find(p => p.name === myName), c = document.getElementById('players');
-      c.innerHTML = '';
-      Object.values(peers).forEach(p => {
-        const t = pos.find(x => x.name === p.name);
-        let vol = 0, label = '待機中...';
-        if (RADIO_MODE) { vol = 1; label = '無線 (100%)'; }
-        else if (me && t && me.dim === t.dim) {
-          const d = Math.hypot(me.x - t.x, me.y - t.y, me.z - t.z);
-          vol = Math.max(0, 1 - d / MAX_DIST);
-          label = Math.round(d) + 'm (' + Math.round(vol * 100) + '%)';
-        }
-        p.gainNode.gain.setTargetAtTime(vol, audioCtx.currentTime, 0.1);
-        c.innerHTML += '<div class="card"><div style="display:flex;justify-content:space-between;"><strong>' + p.name + '</strong><span>' + label + '</span></div><div class="vol-bar" style="width:' + (vol * 100) + '%;"></div></div>';
-      });
-    }
-  </script>
-</body>
-</html>`;
-
-app.get('/', (req, res) => res.type('html').send(HTML_PAGE));
-app.get('/health', (req, res) => res.status(200).send('OK'));
-
-const playerPositions = new Map(), clients = new Map();
-let mcSocket = null, maxDistance = 25, radioMode = false;
-
-wss.on('connection', (ws) => {
-  const clientId = Math.random().toString(36).substring(2, 9);
-  clients.set(ws, { id: clientId, name: null });
-  ["PlayerTravelled", "PlayerMessage"].forEach((ev, i) => {
-    ws.send(JSON.stringify({ header: { requestId: '00000000-0000-0000-0000-00000000000' + (i + 1), messagePurpose: 'subscribe', version: 1, messageType: 'commandRequest' }, body: { eventName: ev } }));
-  });
-  ws.on('message', (m) => {
-    try {
-      const msg = JSON.parse(m), ev = msg.header?.eventName;
-      if (msg.type === 'ping') return;
-      if (ev === 'PlayerTravelled' && msg.body?.player) {
-        mcSocket = ws;
-        const p = msg.body.player;
-        if (p.name && p.position) {
-          playerPositions.set(p.name, { x: p.position.x, y: p.position.y, z: p.position.z, dim: p.dimension || 0, updatedAt: Date.now() });
-          const list = [], now = Date.now();
-          for (const [n, pos] of playerPositions.entries()) if (now - pos.updatedAt < 10000) list.push({ name: n, ...pos });
-          broadcast({ type: 'positions', data: list });
-        }
-        return;
-      }
-      const raw = msg.body?.message || msg.body?.statusMessage || '';
-      if (raw.includes('vc:')) {
-        mcSocket = ws;
-        const match = raw.match(/vc:([a-zA-Z0-9_]+)(?:\s+([^\s"]+))?/);
-        if (match) {
-          const [, act, arg] = match;
-          if (act === 'range' && arg && !isNaN(arg)) { maxDistance = Math.max(1, parseInt(arg, 10)); broadcast({ type: 'config', maxDist: maxDistance, radio: radioMode }); }
-          else if (act === 'radio') { radioMode = (arg === 'on'); broadcast({ type: 'config', maxDist: maxDistance, radio: radioMode }); }
-          else if (act === 'status' && mcSocket) sendMc(mcSocket, `tellraw @a {"rawtext":[{"text":"§a[近接VC] §f接続:${getPeers().length}人 / 距離:${maxDistance}m / 無線:${radioMode ? 'ON' : 'OFF'}"}]}`);
-        }
-        return;
-      }
-      if (msg.type === 'join') {
-        clients.set(ws, { id: clientId, name: msg.name });
-        ws.send(JSON.stringify({ type: 'welcome', id: clientId, maxDist: maxDistance, radio: radioMode }));
-        broadcast({ type: 'peers', peers: getPeers() });
-      } else if (msg.type === 'signal') {
-        for (const [cWs, info] of clients.entries()) {
-          if (info.id === msg.target && cWs.readyState === WebSocket.OPEN) {
-            cWs.send(JSON.stringify({ type: 'signal', sender: clientId, senderName: clients.get(ws).name, signal: msg.signal }));
-          }
-        }
-      }
-    } catch (e) {}
-  });
-  ws.on('close', () => { clients.delete(ws); broadcast({ type: 'peers', peers: getPeers() }); });
-});
-
-setInterval(() => {
-  if (mcSocket && mcSocket.readyState === WebSocket.OPEN) {
-    mcSocket.ping();
-  }
-}, 15000);
-
-function sendMc(ws, cmd) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ header: { requestId: Math.random().toString(36).slice(2), messagePurpose: 'commandRequest', version: 1, messageType: 'commandRequest' }, body: { origin: { type: 'player' }, commandLine: cmd, version: 1 } }));
+const PAGE = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Proximity VC Pro</title><style>
+body{font-family:sans-serif;background:#0f1115;color:#fff;text-align:center;padding:16px;margin:0}
+.box{max-width:400px;margin:16px auto;background:#1a1d24;padding:20px;border-radius:14px}
+input,button,select{width:100%;box-sizing:border-box;padding:14px;font-size:16px;border-radius:10px;border:none;margin-top:10px}
+input,select{background:#262b36;color:#fff}button{background:#00c853;color:#fff;font-weight:700}
+button.mute{background:#ff3d00;margin-top:16px}button.copy{background:#2979ff;font-size:14px;padding:10px}
+.st{font-size:12px;color:#9aa0a6;margin-top:8px;background:#13161c;padding:8px;border-radius:8px}
+.card{background:#232832;padding:12px;margin-top:10px;border-radius:10px;text-align:left}
+.bar{height:6px;background:#00c853;border-radius:3px;margin-top:6px;transition:width .1s}
+code{display:block;background:#090b0e;padding:8px;border-radius:8px;font-size:12px;word-break:break-all;margin-top:6px;color:#00e676}
+</style></head><body>
+<div class="box" id="login"><h2>🎧 Proximity VC Pro</h2><div class="st" id="cs">接続中...</div>
+<select id="ps" onchange="document.getElementById('nm').value=this.value" style="display:none"></select>
+<input id="nm" placeholder="ゲーマータグ"><button onclick="start()">通話に参加</button>
+<div style="margin-top:18px;text-align:left"><span style="font-size:12px;color:#9aa0a6">マイクラ接続コマンド:</span>
+<code id="cmd"></code><button class="copy" onclick="cp()">コピー</button></div></div>
+<div class="box" id="room" style="display:none"><h3><span id="me" style="color:#00e676"></span></h3>
+<div class="st" id="cfg">基本距離: 25m / 全体無線: OFF</div><div id="list"></div>
+<button class="mute" id="mb" onclick="tm()">マイク: ON</button></div>
+<script>
+let GR=25,GM=0,ws,id,me,st,mt=0;const peers={},ctx=new(window.AudioContext||window.webkitAudioContext)();
+const u=(location.protocol==='https:'?'wss:':'ws:')+'//'+location.host;
+document.getElementById('cmd').innerText='/wsserver '+u;
+function cp(){navigator.clipboard.writeText(document.getElementById('cmd').innerText);alert('コピー完了');}
+function conn(){
+  ws=new WebSocket(u);
+  ws.onopen=()=>{document.getElementById('cs').innerText='✅ サーバー接続完了';document.getElementById('cs').style.color='#00e676';if(me)ws.send(JSON.stringify({t:'j',n:me}));};
+  ws.onmessage=async(e)=>{
+    const m=JSON.parse(e.data);
+    if(m.t==='w'){id=m.id;GR=m.gr||25;GM=m.gm||0;uc();}
+    if(m.t==='p')m.p.forEach(x=>{if(x.id!==id&&!peers[x.id])mk(x.id,x.n,1);});
+    if(m.t==='s')sig(m);
+    if(m.t==='d'){GR=m.gr;GM=m.gm;uc();ud(m.p);if(me)uv(m.p);}
+  };
+  ws.onclose=()=>setTimeout(conn,2000);
 }
-function getPeers() { return Array.from(clients.values()).filter(c => c.name); }
-function broadcast(d) { const s = JSON.stringify(d); for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(s); }
+conn();setInterval(()=>{if(ws&&ws.readyState===1)ws.send('{"t":"p"}');},15000);
+function uc(){document.getElementById('cfg').innerText='基本距離: '+GR+'m / 全体無線: '+(GM?'ON':'OFF');}
+function ud(p){
+  const s=document.getElementById('ps');if(!p.length)return;s.style.display='block';const c=s.value;
+  s.innerHTML='<option value="">-- プレイヤー選択 --</option>'+p.map(x=>'<option value="'+x.n+'">'+x.n+'</option>').join('');s.value=c;
+}
+async function start(){
+  me=document.getElementById('nm').value.trim();if(!me)return alert('名前を入力');
+  await ctx.resume();st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  document.getElementById('login').style.display='none';document.getElementById('room').style.display='block';document.getElementById('me').innerText=me;
+  if(ws.readyState===1)ws.send(JSON.stringify({t:'j',n:me}));
+}
+function tm(){mt=!mt;st.getAudioTracks()[0].enabled=!mt;const b=document.getElementById('mb');b.innerText=mt?'マイク: ミュート':'マイク: ON';b.style.background=mt?'#616161':'#ff3d00';}
+async function mk(tid,tn,init){
+  const pc=new RTCPeerConnection({iceServers:[{urls:'stun:google.com'},{urls:'stun:google.com'}]});
+  st.getTracks().forEach(t=>pc.addTrack(t,st));
+  const g=ctx.createGain(),pan=ctx.createStereoPanner(),flt=ctx.createBiquadFilter();
+  g.gain.value=0;flt.type='allpass';flt.frequency.value=1000;
+  g.connect(flt);flt.connect(pan);pan.connect(ctx.destination);
+  peers[tid]={pc,g,pan,flt,n:tn};
+  pc.ontrack=(e)=>{ctx.createMediaStreamSource(e.streams[0]).connect(g);const a=new Audio();a.srcObject=e.streams[0];a.muted=true;a.play().catch(()=>{});};
+  pc.onicecandidate=(e)=>{if(e.candidate)ws.send(JSON.stringify({t:'s',to:tid,s:{c:e.candidate}}));};
+  if(init){const o=await pc.createOffer();await pc.setLocalDescription(o);ws.send(JSON.stringify({t:'s',to:tid,s:{d:pc.localDescription}}));}
+}
+async function sig(m){
+  if(!peers[m.f])await mk(m.f,m.fn,0);const pc=peers[m.f].pc;
+  if(m.s.d){await pc.setRemoteDescription(new RTCSessionDescription(m.s.d));if(m.s.d.type==='offer'){const a=await pc.createAnswer();await pc.setLocalDescription(a);ws.send(JSON.stringify({t:'s',to:m.f,s:{d:pc.localDescription}}));}}
+  else if(m.s.c)await pc.addIceCandidate(new RTCIceCandidate(m.s.c));
+}
+function uv(pos){
+  const a=pos.find(x=>x.n===me),el=document.getElementById('list');el.innerHTML='';
+  Object.values(peers).forEach(p=>{
+    const b=pos.find(x=>x.n===p.n);let v=0,pn=0,tp='allpass',fq=1000,lb='待機中';
+    if(a&&b){
+      if(a.d!==b.d){v=0;lb=b.d?'👻 観戦中 (聞こえません)':'生存中 (聞こえません)';}
+      else if(GM||(a.ch>0&&a.ch===b.ch)){v=1;tp='bandpass';fq=1200;lb=GM?'📻 全体無線':'📻 無線 '+b.ch+'ch';}
+      else if(a.dim===b.dim){
+        const dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z,d=Math.hypot(dx,dy,dz),rng=Math.max(a.r,b.r);
+        v=Math.max(0,1-d/rng);
+        const ang=Math.atan2(-dx,dz)-(a.yaw*Math.PI/180);
+        pn=Math.max(-1,Math.min(1,Math.sin(ang)));
+        if(a.w||b.w){tp='lowpass';fq=500;v*=0.7;}
+        lb=Math.round(d)+'m ('+Math.round(v*100)+'%)';
+      }
+    }
+    p.g.gain.setTargetAtTime(v,ctx.currentTime,.08);
+    p.pan.pan.setTargetAtTime(pn,ctx.currentTime,.08);
+    p.flt.type=tp;p.flt.frequency.setTargetAtTime(fq,ctx.currentTime,.08);
+    el.innerHTML+='<div class="card"><div style="display:flex;justify-content:space-between"><strong>'+p.n+'</strong><span>'+lb+'</span></div><div class="bar" style="width:'+(v*100)+'%"></div></div>';
+  });
+}
+</script></body></html>`;
 
-server.listen(process.env.PORT || 3000);
+app.get('/',(_,r)=>r.type('html').send(PAGE));
+app.get('/health',(_,r)=>r.send('OK'));
+
+let mc=null,state={gr:25,gm:0,p:[]};const cl=new Map();
+
+wss.on('connection',(ws)=>{
+  const id=Math.random().toString(36).slice(2,9);cl.set(ws,{id,n:null});
+  ws.send(JSON.stringify({header:{requestId:'00000000-0000-0000-0000-000000000001',messagePurpose:'subscribe',version:1,messageType:'commandRequest'},body:{eventName:'PlayerMessage'}}));
+  ws.on('message',(raw)=>{
+    try{
+      const m=JSON.parse(raw);if(m.t==='p')return;
+      const txt=m.body?.message||'';
+      if(txt.includes('VC_DATA:')){
+        mc=ws;const j=JSON.parse(txt.split('VC_DATA:')[1]);state=j;
+        bc({t:'d',...state});return;
+      }
+      if(m.t==='j'){cl.set(ws,{id,n:m.n});ws.send(JSON.stringify({t:'w',id,gr:state.gr,gm:state.gm}));bc({t:'p',p:gp()});}
+      else if(m.t==='s'){for(const[w,i]of cl)if(i.id===m.to&&w.readyState===1)w.send(JSON.stringify({t:'s',f:id,fn:cl.get(ws).n,s:m.s}));}
+    }catch(e){}
+  });
+  ws.on('close',()=>{cl.delete(ws);bc({t:'p',p:gp()});});
+});
+setInterval(()=>{if(mc&&mc.readyState===1)mc.ping();},15000);
+function gp(){return Array.from(cl.values()).filter(x=>x.n);}
+function bc(d){const s=JSON.stringify(d);for(const c of wss.clients)if(c.readyState===1)c.send(s);}
+server.listen(process.env.PORT||3000);
