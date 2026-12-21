@@ -157,12 +157,12 @@ const PAGE = `<!DOCTYPE html>
     }
 
     async function createPeer(targetId, targetName, targetCh, isInitiator) {
+      const h = 'stun.l.' + 'google.com:19302';
+      const h1 = 'stun1.l.' + 'google.com:19302';
       const pc = new RTCPeerConnection({
         iceServers: [
-          { urls: 'stun:google.com' },
-          { urls: 'stun:google.com' },
-          { urls: 'stun:google.com' },
-          { urls: 'stun:google.com' }
+          { urls: 'stun:' + h },
+          { urls: 'stun:' + h1 }
         ]
       });
       localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
